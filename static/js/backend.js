@@ -1144,8 +1144,18 @@
         const m = String(body.filename || "").match(/(\d{4}-\d{2}-\d{2})/);
         if (!m) return jres({ ok: false, error: "無法從檔名解析日期" }, 400);
         log(`📂 載入（ERDDAP）：${m[1]}`);
-        const f = await loadMainField(m[1]);
-        if (!f) return jres({ ok: false, error: `${m[1]} 資料取得失敗（尚未發布或連線問題）` }, 502);
+        let f = await loadMainField(m[1]);
+        if (!f) {
+          // MUR 於 ERDDAP 通常延遲 1-2 天發布；若點選的是最近日期，往前回退最多 3 天
+          log(`ℹ️ ${m[1]} 尚未發布，自動往前回退尋找最新可用日期…`);
+          const d0 = new Date(m[1] + "T00:00:00Z");
+          for (let k = 1; k <= 3 && !f; k++) {
+            const d = new Date(d0); d.setUTCDate(d.getUTCDate() - k);
+            f = await loadMainField(d.toISOString().slice(0, 10));
+          }
+          if (f) log(`ℹ️ 改以最新可用日期 ${f.date} 載入`);
+        }
+        if (!f) return jres({ ok: false, error: `${m[1]}（含往前 3 天）資料取得失敗（尚未發布或連線問題）` }, 502);
         log(`✅ 載入完成 — ${f.date} | shape=${f.ny}×${f.nx} | T=${f.stats.min} ~ ${f.stats.max} °C`);
         return jres({ ok: true });
       }
