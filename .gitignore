@@ -1,0 +1,7 @@
+.DS_Store
+Thumbs.db
+*.log
+node_modules/
+# 憑證絕不入庫
+earthdata_token.txt
+.netrc
