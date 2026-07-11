@@ -56,6 +56,7 @@
     seriesStatus: { active: false, progress: 0, message: "", completed: false, error: null },
     coastline: null,
     dayCache: new Map(),  // `${dataset}_s${stride}_${date}` → grid | "404"
+    transport: "auto",    // "auto"（先試 .nc）| "jsonp"（CORS 被擋後自動切換）
   };
 
   function log(msg) {
@@ -182,20 +183,131 @@
     return out;
   }
 
+  // ── 傳輸層 ──
+  // 優先 .nc 二進位（快、小）；若瀏覽器跨域被擋（CORS），自動退到
+  // ERDDAP 官方支援的 JSONP（.json + &.jsonp=callback，不受 CORS 限制）。
+  const FETCH_TIMEOUT_MS = 120000;
+
+  function fetchWithTimeout(url, ms = FETCH_TIMEOUT_MS) {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), ms);
+    return fetch(url, { signal: ctl.signal }).finally(() => clearTimeout(t));
+  }
+
+  function isNetworkErr(e) {
+    return e && (e.name === "TypeError" || e.name === "AbortError" ||
+      /Failed to fetch|NetworkError|CORS|abort/i.test(e.message || ""));
+  }
+
+  function jsonp(url, timeoutMs = 300000) {
+    return new Promise((resolve, reject) => {
+      const cb = "__erddap_cb_" + Math.random().toString(36).slice(2);
+      const s = document.createElement("script");
+      const t = setTimeout(() => { cleanup(); reject(new Error("JSONP 逾時")); }, timeoutMs);
+      function cleanup() { clearTimeout(t); try { delete window[cb]; } catch (_) {} s.remove(); }
+      window[cb] = (data) => { cleanup(); resolve(data); };
+      s.onerror = () => { cleanup(); reject(new Error("JSONP 載入失敗（404 或網路阻擋）")); };
+      s.src = url + (url.includes("?") ? "&" : "?") + ".jsonp=" + cb;
+      document.head.appendChild(s);
+    });
+  }
+
+  function jsonDayUrl(host, ds, date, stride) {
+    const subset =
+      `[(${date}T00:00:00Z):1:(${date}T23:59:59Z)]` +
+      `[(${LAT_MIN}):${stride}:(${LAT_MAX})]` +
+      `[(${LON_MIN}):${stride}:(${LON_MAX})]`;
+    const q = ds.var.split(",").map(v => v + subset).join(",");
+    return `${host}/${ds.id}.json?${q}`;
+  }
+
+  function tableToGrid(tbl, ds) {
+    const cols = tbl.table.columnNames, rows = tbl.table.rows;
+    if (!rows || !rows.length) throw new Error("JSONP 回應無資料列");
+    const iT = cols.indexOf("time");
+    const iLa = cols.indexOf("latitude") >= 0 ? cols.indexOf("latitude") : cols.indexOf("lat");
+    const iLo = cols.indexOf("longitude") >= 0 ? cols.indexOf("longitude") : cols.indexOf("lon");
+    const varIdx = cols.map((_, k) => k).filter(k => ![iT, iLa, iLo].includes(k));
+    const t0 = iT >= 0 ? rows[0][iT] : null;
+    const latIdx = new Map(), lonIdx = new Map();
+    const lats = [], lons = [];
+    for (const r of rows) {
+      if (t0 != null && r[iT] !== t0) continue;
+      const la = Number(r[iLa]), lo = Number(r[iLo]);
+      if (!latIdx.has(la)) { latIdx.set(la, lats.length); lats.push(la); }
+      if (!lonIdx.has(lo)) { lonIdx.set(lo, lons.length); lons.push(lo); }
+    }
+    const ny = lats.length, nx = lons.length;
+    const bufs = varIdx.map(() => {
+      const a = new Float32Array(ny * nx); a.fill(NaN); return a;
+    });
+    const sums = varIdx.map(() => 0), cnts = varIdx.map(() => 0);
+    for (const r of rows) {
+      if (t0 != null && r[iT] !== t0) continue;
+      const i = latIdx.get(Number(r[iLa])), j = lonIdx.get(Number(r[iLo]));
+      for (let v = 0; v < varIdx.length; v++) {
+        let x = r[varIdx[v]];
+        x = x == null ? NaN : Number(x);
+        bufs[v][i * nx + j] = x;
+        if (Number.isFinite(x)) { sums[v] += x; cnts[v]++; }
+      }
+    }
+    // kelvin safety net
+    for (let v = 0; v < bufs.length; v++)
+      if (cnts[v] && sums[v] / cnts[v] > 200)
+        for (let k = 0; k < bufs[v].length; k++) bufs[v][k] -= 273.15;
+    // lat 需遞增
+    let latArr = lats, flip = lats.length > 1 && lats[0] > lats[lats.length - 1];
+    if (flip) {
+      latArr = lats.slice().reverse();
+      for (let v = 0; v < bufs.length; v++) bufs[v] = flipRows(bufs[v], ny, nx);
+    }
+    const isCur = cols.includes("u_current") && cols.includes("v_current");
+    if (isCur) {
+      const iu = varIdx.indexOf(cols.indexOf("u_current"));
+      const iv = varIdx.indexOf(cols.indexOf("v_current"));
+      return { lat: latArr, lon: lons, u: bufs[iu], v: bufs[iv], ny, nx };
+    }
+    return { lat: latArr, lon: lons, data: bufs[0], ny, nx };
+  }
+
   async function fetchDay(date, stride, dataset, progressCb) {
     const ds = DATASETS[dataset];
     const key = `${dataset}_s${stride}_${date}`;
     const cached = S.dayCache.get(key);
     if (cached) return cached === "404" ? null : cached;
-    let lastErr = null;
+    let lastErr = null, sawNetworkErr = false;
     for (const host of (ds.hosts || ERDDAP_HOSTS)) {
+      const hostShort = host.replace(/^https:\/\//, "").split("/")[0];
+      // 1) .nc 二進位（CORS 可用時）
+      if (S.transport !== "jsonp") {
+        try {
+          if (progressCb) log(`  ↳ 讀取 ${date}（${hostShort}, .nc）…`);
+          const r = await fetchWithTimeout(dayUrl(host, ds, date, stride));
+          if (r.status === 404) { lastErr = "404（該日資料尚未發布）"; continue; }
+          if (!r.ok) { lastErr = `${r.status} ${r.statusText}`; continue; }
+          const buf = await readBodyWithProgress(r, progressCb);
+          const grid = parseGridNc(buf, ds.var);
+          grid.date = date; grid.dataset = dataset; grid.stride = stride;
+          if (S.dayCache.size > 260) S.dayCache.clear();
+          S.dayCache.set(key, grid);
+          return grid;
+        } catch (e) {
+          lastErr = e.message || String(e);
+          if (isNetworkErr(e)) sawNetworkErr = true;
+          else continue; // 非網路錯誤（如解析失敗）→ 試下一個 host 的 .nc
+        }
+      }
+      // 2) JSONP（跨域被擋時的官方後備通道）
       try {
-        const r = await fetch(dayUrl(host, ds, date, stride));
-        if (r.status === 404) { lastErr = "404（該日資料尚未發布）"; continue; }
-        if (!r.ok) { lastErr = `${r.status} ${r.statusText}`; continue; }
-        const buf = await readBodyWithProgress(r, progressCb);
-        const grid = parseGridNc(buf, ds.var);
+        if (progressCb) log(`  ↳ 讀取 ${date}（${hostShort}, JSONP）…`);
+        const tbl = await jsonp(jsonDayUrl(host, ds, date, stride));
+        const grid = tableToGrid(tbl, ds);
         grid.date = date; grid.dataset = dataset; grid.stride = stride;
+        if (S.transport !== "jsonp") {
+          S.transport = "jsonp";
+          log("🔀 偵測到瀏覽器跨域限制（CORS），已自動切換為 ERDDAP JSONP 傳輸");
+        }
         if (S.dayCache.size > 260) S.dayCache.clear();
         S.dayCache.set(key, grid);
         return grid;
@@ -204,7 +316,8 @@
       }
     }
     if (lastErr && lastErr.startsWith("404")) S.dayCache.set(key, "404");
-    log(`  ⚠️ ${DATASETS[dataset].name} ${date}：${lastErr}`);
+    log(`  ⚠️ ${DATASETS[dataset].name} ${date}：${lastErr}` +
+      (sawNetworkErr ? "（若持續發生，可能為機關網路阻擋 NOAA 網域）" : ""));
     return null;
   }
 
@@ -620,9 +733,21 @@
     let lastErr = null;
     for (const host of ERDDAP_HOSTS) {
       try {
-        const r = await fetch(`${host}/jplMURSST41${q}`);
-        if (!r.ok) { lastErr = `${r.status}`; continue; }
-        const rows = (await r.json()).table.rows;
+        let tbl;
+        if (S.transport === "jsonp") {
+          tbl = await jsonp(`${host}/jplMURSST41${q}`);
+        } else {
+          try {
+            const r = await fetchWithTimeout(`${host}/jplMURSST41${q}`);
+            if (!r.ok) { lastErr = `${r.status}`; continue; }
+            tbl = await r.json();
+          } catch (e) {
+            if (!isNetworkErr(e)) throw e;
+            tbl = await jsonp(`${host}/jplMURSST41${q}`); // CORS 後備
+            S.transport = "jsonp";
+          }
+        }
+        const rows = tbl.table.rows;
         const dates = [], values = [];
         for (const row of rows) {
           dates.push(String(row[0]).slice(0, 10));
@@ -1316,14 +1441,15 @@
   };
 
   // 啟動訊息
-  log("🌐 GitHub Pages 靜態版啟動 — 資料來源 NOAA CoastWatch ERDDAP（免認證）");
+  log("🌐 GitHub Pages 靜態版啟動 v1.1 — 資料來源 NOAA CoastWatch ERDDAP（免認證）");
   log("ℹ️ 功能差異：NASA 1km 全解析下載與 .nc 上傳改由 ERDDAP 子集取代；匯出支援 CSV / GeoJSON / GIF / PNG");
 
   // 對外（除錯/測試用）
   window.__SST_BACKEND__ = {
-    S, DATASETS, route, transect, cayulaCornillon, removeSmallFronts,
+    S, DATASETS, route, transect, cayulaCornillon, removeSmallFronts, tableToGrid,
     seriesAnomaly, framePayload, chlPayload, currentsPayload, dateRange,
     finiteStats, gridToPayload, makeCmapLUT, frontsToGeojson, exportCsvText,
     cropGrid, parseGridNc, strideForMaxPoints, bilinear, haversine,
   };
 })();
+// build: v1.1 jsonp-fallback
